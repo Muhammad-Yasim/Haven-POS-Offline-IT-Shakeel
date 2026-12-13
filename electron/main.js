@@ -48,6 +48,8 @@ const { registerNotifHandlers } = require('./ipc/notifications.ipc');
 const { registerReportHandlers } = require('./ipc/reports.ipc');
 const { registerSettingsHandlers } = require('./ipc/settings.ipc');
 const { registerDashboardHandlers } = require('./ipc/dashboard.ipc');
+const { registerBackupHandlers } = require('./ipc/backup.ipc');
+const { startAutoBackupScheduler, stopAutoBackupScheduler } = require('./backup/googleDriveBackup');
 
 // ---------------------------------------------------------------------------
 // Window reference — keep it in module scope to prevent GC
@@ -180,13 +182,15 @@ app.whenReady().then(() => {
   registerReportHandlers();
   registerSettingsHandlers();
   registerDashboardHandlers();
+  registerBackupHandlers();
   // Additional handlers registered in later phases go here.
 
   // 3. Create the browser window
   createWindow();
 
-  // 4. Start tracking usage runtime
+  // 4. Start tracking usage runtime & 15-minute Google Drive auto-backup check
   startUsageTracking();
+  startAutoBackupScheduler();
 
   // macOS: re-create window when dock icon is clicked and no windows exist
   app.on('activate', () => {
@@ -197,6 +201,7 @@ app.whenReady().then(() => {
 // Clean up timer and persist state on quit
 app.on('before-quit', () => {
   stopUsageTracking();
+  stopAutoBackupScheduler();
 });
 
 // Quit when all winelahielaeldows are closed (except on macOS)

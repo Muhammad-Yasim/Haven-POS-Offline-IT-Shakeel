@@ -796,6 +796,17 @@ function recordPurchaseDuePayment({ purchaseId, amount, paymentMethod, paidOn })
         reference_id: purchaseId,
         amount: -amt,
       });
+
+      const { insertPaymentHistoryEntry } = require('./contacts.repo');
+      insertPaymentHistoryEntry(db, {
+        businessId: purchase.business_id,
+        contactId: purchase.supplier_id,
+        paymentType: 'pay',
+        amount: amt,
+        paymentMethod: paymentMethod || purchase.payment_method || 'Cash',
+        note: `Purchase #${purchaseId} due payment`,
+        allocations: [{ id: purchaseId, applied: amt, remainingDue: Math.max(remaining, 0) }],
+      });
     }
 
     return { success: true, purchaseId, newAdvance };

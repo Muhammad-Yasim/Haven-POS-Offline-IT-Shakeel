@@ -7,16 +7,16 @@ import './Sidebar.css';
 const NAV_ITEMS = [
   {
     to: '/dashboard',
-    label: 'Dashboard',
+    label: 'Dashboard', 
     module: null,
     icon: 'dashboard',
   },
-  // {
-  //   to: '/pos', 
-  //   label: 'POS Billing',
-  //   module: 'pos',
-  //   icon: 'pos',
-  // },
+  {
+    to: '/pos',
+    label: 'POS Billing',
+    module: 'pos',
+    icon: 'pos',
+  },
   {
     to: '/contacts',
     label: 'Parties',

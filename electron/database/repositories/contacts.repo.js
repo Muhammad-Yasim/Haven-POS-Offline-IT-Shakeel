@@ -275,35 +275,279 @@ function deleteContact(id, businessId = 1) {
 /**
  * Get contact ledger history
  */
-function getContactLedger(contactId, businessId = 1) {
+function getContactLedger(contactId, businessId) {
   const db = getDb();
+  const bizId = Number(businessId || authRepo.getCurrentBusinessId() || 1);
   return db.prepare(`
     SELECT * FROM contact_ledger
     WHERE contact_id = ? AND business_id = ?
     ORDER BY created_at ASC
-  `).all(contactId, businessId);
+  `).all(Number(contactId), bizId);
+}
+
+/**
+ * Get contact payment history (newest first) with date, time, method,
+ * invoice allocations, and balance before/after.
+ */
+function getPaymentHistory(contactId, businessId) {
+  const db = getDb();
+  const bizId = Number(businessId || authRepo.getCurrentBusinessId() || 1);
+  return db.prepare(`
+    SELECT cp.*, u.first_name, u.last_name, u.username
+    FROM contact_payments cp
+    LEFT JOIN users u ON u.id = cp.created_by
+    WHERE cp.contact_id = ? AND cp.business_id = ?
+    ORDER BY cp.paid_at DESC, cp.id DESC
+  `).all(Number(contactId), bizId);
+}
+
+/**
+ * Insert a contact_payments audit entry inside an already-open transaction.
+ * Computes balance_after from the current contact_ledger state if omitted.
+ */
+function insertPaymentHistoryEntry(db, {
+  businessId,
+  contactId,
+  paymentType,
+  amount,
+  paymentMethod = 'Cash',
+  note = null,
+  allocations = null,
+  balanceBefore = null,
+  balanceAfter = null,
+  createdBy = null,
+}) {
+  const amt = Math.round(Number(amount || 0) * 100) / 100;
+  if (amt <= 0) return null;
+
+  const bizId = Number(businessId || authRepo.getCurrentBusinessId() || 1);
+  const cId = Number(contactId);
+
+  let balAfter = balanceAfter;
+  if (balAfter == null) {
+    const contactRow = getContactById(cId, bizId);
+    balAfter = contactRow ? Math.round(Number(contactRow.balance || 0) * 100) / 100 : null;
+  }
+  const balBefore = balanceBefore != null
+    ? Math.round(Number(balanceBefore) * 100) / 100
+    : (balAfter != null ? Math.round((balAfter + amt) * 100) / 100 : null);
+
+  let resolvedType = paymentType;
+  if (!resolvedType) {
+    const cRow = db.prepare('SELECT contact_type FROM contacts WHERE id = ?').get(cId);
+    resolvedType = cRow?.contact_type === 'supplier' ? 'pay' : 'receive';
+  }
+
+  const userId = createdBy || authRepo.getCurrentUserId() || null;
+  const allocStr = Array.isArray(allocations) && allocations.length > 0
+    ? JSON.stringify(allocations)
+    : null;
+
+  const res = db.prepare(`
+    INSERT INTO contact_payments (
+      business_id, contact_id, payment_type, amount, payment_method,
+      note, allocation_json, balance_before, balance_after, created_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    bizId,
+    cId,
+    resolvedType,
+    amt,
+    paymentMethod || 'Cash',
+    note || null,
+    allocStr,
+    balBefore,
+    balAfter,
+    userId
+  );
+
+  return Number(res.lastInsertRowid);
 }
 
 /**
  * Record a payment against contact ledger
  * (Negative amount reduces debt)
  */
-function recordPayment({ contactId, amount, paymentMethod, note, businessId = 1 }) {
+function recordPayment({ contactId, amount, paymentMethod, note, businessId }) {
   const db = getDb();
-  const payAmount = Number(amount);
+  const bizId = Number(businessId || authRepo.getCurrentBusinessId() || 1);
+  const cId = Number(contactId);
+  const payAmount = Math.round(Number(amount) * 100) / 100;
   if (payAmount <= 0) {
     throw new Error('Payment amount must be greater than zero.');
   }
 
   return transaction(() => {
+    const contactBefore = getContactById(cId, bizId);
+    const balBefore = contactBefore ? Math.round(Number(contactBefore.balance || 0) * 100) / 100 : null;
+
     // Negative amount on ledger reduces contact balance
     const result = db.prepare(`
       INSERT INTO contact_ledger (
         business_id, contact_id, reference_type, reference_id, amount
       ) VALUES (?, ?, 'payment', NULL, ?)
-    `).run(businessId, Number(contactId), -payAmount);
+    `).run(bizId, cId, -payAmount);
+
+    const balAfter = balBefore != null ? Math.round((balBefore - payAmount) * 100) / 100 : null;
+    insertPaymentHistoryEntry(db, {
+      businessId: bizId,
+      contactId: cId,
+      paymentType: contactBefore?.contact_type === 'supplier' ? 'pay' : 'receive',
+      amount: payAmount,
+      paymentMethod: paymentMethod || 'Cash',
+      note: note || 'Payment adjustment',
+      balanceBefore: balBefore,
+      balanceAfter: balAfter,
+    });
 
     return { id: Number(result.lastInsertRowid) };
+  });
+}
+
+/**
+ * Settle a general payment (Receive from Customer or Pay Supplier) using
+ * First-Come, First-Served (oldest pending sale/purchase first) inside one
+ * atomic SQLite transaction. Any remaining amount after all open invoices
+ * (e.g. opening balance) is recorded directly in contact_ledger.
+ */
+function settlePayment({ contactId, amount, paymentMethod, note, businessId }) {
+  const db = getDb();
+  const bizId = Number(businessId || authRepo.getCurrentBusinessId() || 1);
+  const cId = Number(contactId);
+  const payAmount = Math.round(Number(amount) * 100) / 100;
+
+  if (!cId) throw new Error('Contact ID is required.');
+  if (isNaN(payAmount) || payAmount <= 0) {
+    throw new Error('Payment amount must be greater than zero.');
+  }
+
+  return transaction(() => {
+    const contact = getContactById(cId, bizId);
+    if (!contact) throw new Error('Contact not found.');
+
+    const outstanding = Math.round(Number(contact.balance || 0) * 100) / 100;
+    if (outstanding <= 0) {
+      throw new Error(
+        `No outstanding balance. There is nothing to ${contact.contact_type === 'customer' ? 'receive' : 'pay'} right now.`
+      );
+    }
+    if (payAmount > outstanding) {
+      throw new Error(
+        `Amount (${payAmount.toFixed(2)}) cannot exceed the outstanding balance of ${outstanding.toFixed(2)}.`
+      );
+    }
+
+    let remaining = payAmount;
+    const settledInvoices = [];
+    const method = paymentMethod || 'Cash';
+    const today = new Date().toISOString().slice(0, 10);
+
+    if (contact.contact_type === 'customer') {
+      const openSales = db.prepare(`
+        SELECT id, sale_date, grand_total, paid_amount, due_amount, payment_method
+        FROM sales
+        WHERE business_id = ?
+          AND customer_id = ?
+          AND status IN ('confirmed', 'shipped', 'returned', 'partially_returned')
+          AND is_active = 1
+          AND due_amount > 0
+        ORDER BY sale_date ASC, id ASC
+      `).all(bizId, cId);
+
+      for (const sale of openSales) {
+        if (remaining <= 0) break;
+        const saleDue = Math.round(Number(sale.due_amount || 0) * 100) / 100;
+        if (saleDue <= 0) continue;
+
+        const toPay = Math.round(Math.min(saleDue, remaining) * 100) / 100;
+        const newPaid = Math.round((Number(sale.paid_amount || 0) + toPay) * 100) / 100;
+        const newDue = Math.max(Math.round((saleDue - toPay) * 100) / 100, 0);
+
+        db.prepare(`
+          UPDATE sales
+          SET paid_amount = ?, due_amount = ?, payment_method = ?
+          WHERE id = ?
+        `).run(newPaid, newDue, method || sale.payment_method || null, sale.id);
+
+        db.prepare(`
+          INSERT INTO contact_ledger (
+            business_id, contact_id, reference_type, reference_id, amount
+          ) VALUES (?, ?, 'payment', ?, ?)
+        `).run(bizId, cId, sale.id, -toPay);
+
+        settledInvoices.push({ id: sale.id, applied: toPay, remainingDue: newDue });
+        remaining = Math.round((remaining - toPay) * 100) / 100;
+      }
+    } else {
+      const openPurchases = db.prepare(`
+        SELECT id, purchase_date, grand_total, advance_payment, payment_method,
+               (grand_total - advance_payment) AS due
+        FROM purchases
+        WHERE business_id = ?
+          AND supplier_id = ?
+          AND is_active = 1
+          AND purchase_status = 'received'
+          AND (grand_total - advance_payment) > 0
+        ORDER BY purchase_date ASC, id ASC
+      `).all(bizId, cId);
+
+      for (const pur of openPurchases) {
+        if (remaining <= 0) break;
+        const purDue = Math.round(Number(pur.due || 0) * 100) / 100;
+        if (purDue <= 0) continue;
+
+        const toPay = Math.round(Math.min(purDue, remaining) * 100) / 100;
+        const newAdvance = Math.round((Number(pur.advance_payment || 0) + toPay) * 100) / 100;
+        const newDue = Math.max(Math.round((purDue - toPay) * 100) / 100, 0);
+
+        db.prepare(`
+          UPDATE purchases
+          SET advance_payment = ?, payment_method = ?, paid_on = ?
+          WHERE id = ?
+        `).run(newAdvance, method || pur.payment_method || 'Cash', today, pur.id);
+
+        db.prepare(`
+          INSERT INTO contact_ledger (
+            business_id, contact_id, reference_type, reference_id, amount
+          ) VALUES (?, ?, 'payment', ?, ?)
+        `).run(bizId, cId, pur.id, -toPay);
+
+        settledInvoices.push({ id: pur.id, applied: toPay, remainingDue: newDue });
+        remaining = Math.round((remaining - toPay) * 100) / 100;
+      }
+    }
+
+    if (remaining > 0) {
+      db.prepare(`
+        INSERT INTO contact_ledger (
+          business_id, contact_id, reference_type, reference_id, amount
+        ) VALUES (?, ?, 'payment', NULL, ?)
+      `).run(bizId, cId, -remaining);
+    }
+
+    const allocations = [...settledInvoices];
+    if (remaining > 0) {
+      allocations.push({ id: null, applied: remaining, label: 'Opening / General Balance' });
+    }
+
+    insertPaymentHistoryEntry(db, {
+      businessId: bizId,
+      contactId: cId,
+      paymentType: contact.contact_type === 'supplier' ? 'pay' : 'receive',
+      amount: payAmount,
+      paymentMethod: method,
+      note: note || (contact.contact_type === 'supplier' ? 'Supplier payment' : 'Customer payment received'),
+      allocations,
+      balanceBefore: outstanding,
+      balanceAfter: Math.round((outstanding - payAmount) * 100) / 100,
+    });
+
+    return {
+      contactId: cId,
+      totalPaid: payAmount,
+      settledInvoices,
+      unlinkedApplied: remaining,
+    };
   });
 }
 
@@ -315,5 +559,8 @@ module.exports = {
   softDeleteContact,
   deleteContact,
   getContactLedger,
+  getPaymentHistory,
+  insertPaymentHistoryEntry,
   recordPayment,
+  settlePayment,
 };

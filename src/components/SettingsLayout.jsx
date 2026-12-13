@@ -53,6 +53,11 @@ export default function SettingsLayout({ children, title, subtitle }) {
 
           <div className="settings-nav-group">
             <div className="settings-nav-title">System</div>
+            {isOwner && (
+              <NavLink to="/settings/backup" className="settings-nav-link">
+                <span className="settings-nav-icon">☁️</span> Google Drive Backup
+              </NavLink>
+            )}
             <NavLink to="/settings/about" className="settings-nav-link">
               <span className="settings-nav-icon">ℹ️</span> About & Device
             </NavLink>

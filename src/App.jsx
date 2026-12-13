@@ -39,6 +39,7 @@ import BusinessSettings from './pages/businessSettings.jsx';
 import Locations from './pages/locations.jsx';
 import LocationForm from './pages/locationForm.jsx';
 import InvoiceReceiptSettings from './pages/invoiceReceiptSettings.jsx';
+import BackupSettings from './pages/backupSettings.jsx';
 import UserPreferences from './pages/userPreferences.jsx';
 import About from './pages/about.jsx';
 import Placeholder from './pages/placeholder.jsx';
@@ -433,6 +434,14 @@ export default function App() {
         element={
           <ProtectedRoute module="settings" action="edit">
             <InvoiceReceiptSettings />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/settings/backup"
+        element={
+          <ProtectedRoute module="settings" action="edit">
+            <BackupSettings />
           </ProtectedRoute>
         }
       />

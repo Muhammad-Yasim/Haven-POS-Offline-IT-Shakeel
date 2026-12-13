@@ -16,6 +16,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { app } = require('electron');
 
 let _db = null;
+let _dbPath = null;
 
 /**
  * Transaction helper for node:sqlite
@@ -85,6 +86,7 @@ function initDb() {
     ? app.getPath('userData')
     : path.join(process.env.APPDATA || '.', 'HavenPOS');
   const dbPath = process.env.HAVEN_DB_PATH || path.join(userDataPath, 'pos-database.db');
+  _dbPath = dbPath;
 
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   console.log(`[DB] Database path: ${dbPath}`);
@@ -114,4 +116,27 @@ function getDb() {
   return _db;
 }
 
-module.exports = { initDb, getDb, transaction };
+function getDbPath() {
+  if (_dbPath) return _dbPath;
+  const userDataPath = (app && typeof app.getPath === 'function')
+    ? app.getPath('userData')
+    : path.join(process.env.APPDATA || '.', 'HavenPOS');
+  return process.env.HAVEN_DB_PATH || path.join(userDataPath, 'pos-database.db');
+}
+
+function closeDb() {
+  if (_db) {
+    try {
+      _db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch (_) {
+      // ignore checkpoint errors during shutdown/restore
+    }
+    try {
+      _db.close();
+    } finally {
+      _db = null;
+    }
+  }
+}
+
+module.exports = { initDb, getDb, getDbPath, closeDb, transaction };

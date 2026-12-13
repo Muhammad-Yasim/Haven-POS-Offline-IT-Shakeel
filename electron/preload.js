@@ -103,7 +103,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     delete: (id) => invoke('contacts:delete', id),
     softDelete: (id) => invoke('contacts:softDelete', id),
     getLedger: (id) => invoke('contacts:getLedger', id),
+    getPaymentHistory: (id) => invoke('contacts:getPaymentHistory', id),
     recordPayment: (payload) => invoke('contacts:recordPayment', payload),
+    settlePayment: (payload) => invoke('contacts:settlePayment', payload),
   },
 
   // =========================================================================
@@ -126,7 +128,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     create: (payload) => invoke('purchaseReturns:create', payload),
   },
   purchaseDue: {
-    getAll: () => invoke('purchaseDue:getAll'),
+    getAll: (filters) => invoke('purchaseDue:getAll', filters),
     recordPayment: (payload) => invoke('purchaseDue:recordPayment', payload),
   },
 
@@ -245,6 +247,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getMetrics: (filters) => invoke('dashboard:getMetrics', filters),
     getGraph: (filters) => invoke('dashboard:getGraph', filters),
     getLowerSections: (filters) => invoke('dashboard:getLowerSections', filters),
+  },
+
+  // =========================================================================
+  // GOOGLE DRIVE BACKUP
+  // =========================================================================
+  backup: {
+    getStatus: () => invoke('backup:getStatus'),
+    connect: () => invoke('backup:connect'),
+    disconnect: () => invoke('backup:disconnect'),
+    setAutoBackup: (enabled) => invoke('backup:setAutoBackup', enabled),
+    runNow: () => invoke('backup:runNow'),
+    restore: () => invoke('backup:restore'),
   },
 
   // =========================================================================

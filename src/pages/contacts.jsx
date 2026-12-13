@@ -35,6 +35,87 @@ export default function Contacts() {
   const [confirmState, setConfirmState] = useState(null);
   const [khataModal, setKhataModal] = useState(null);
   const [ledgerModal, setLedgerModal] = useState(null);
+  const [paymentHistoryModal, setPaymentHistoryModal] = useState(null);
+
+  const formatPaymentDateTime = (isoStr) => {
+    if (!isoStr) return '—';
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return isoStr;
+    try {
+      return d.toLocaleString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+        ...(business?.time_zone ? { timeZone: business.time_zone } : {}),
+      });
+    } catch {
+      return d.toLocaleString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      });
+    }
+  };
+
+  const formatPaymentDetails = (p) => {
+    const parts = [];
+    if (p.allocation_json) {
+      try {
+        const allocs = JSON.parse(p.allocation_json);
+        if (Array.isArray(allocs) && allocs.length > 0) {
+          const prefix = p.payment_type === 'pay' ? 'Purchase' : 'Sale';
+          const listText = allocs
+            .map((a) =>
+              a.id
+                ? `${prefix} #${a.id} (${Number(a.applied || 0).toFixed(2)})`
+                : `${a.label || 'Balance'} (${Number(a.applied || 0).toFixed(2)})`
+            )
+            .join(', ');
+          if (listText) parts.push(listText);
+        }
+      } catch {
+        // ignore invalid JSON
+      }
+    }
+    if (p.note) parts.push(p.note);
+    return parts.join(' — ') || '—';
+  };
+
+  const openPaymentHistoryModal = async (contact) => {
+    setPaymentHistoryModal({
+      contact,
+      loading: true,
+      rows: [],
+      error: '',
+    });
+
+    try {
+      const res = await api.contacts.getPaymentHistory(contact.id);
+      if (res?.error) throw new Error(res.error);
+      setPaymentHistoryModal({
+        contact,
+        loading: false,
+        rows: res?.data || [],
+        error: '',
+      });
+    } catch (err) {
+      setPaymentHistoryModal((prev) =>
+        prev
+          ? {
+            ...prev,
+            loading: false,
+            error: err.message || 'Could not load payment history.',
+          }
+          : null
+      );
+    }
+  };
 
   const openKhataModal = async (contact) => {
     setKhataModal({
@@ -49,23 +130,56 @@ export default function Contacts() {
     });
 
     try {
+      const sortFifo = (a, b) => {
+        const dateA = a.sale_date || a.purchase_date || '';
+        const dateB = b.sale_date || b.purchase_date || '';
+        if (dateA !== dateB) return dateA.localeCompare(dateB);
+        return Number(a.id) - Number(b.id);
+      };
+
       if (tab === 'customer') {
         const res = await api.salesDue.getAll({ business_id: business?.id });
         const allDues = res?.data || [];
-        const contactDues = allDues.filter(
-          (d) => Number(d.customer_id) === Number(contact.id) || Number(d.contacts?.id) === Number(contact.id)
+        const contactDues = allDues
+          .filter(
+            (d) =>
+              (Number(d.customer_id) === Number(contact.id) || Number(d.contacts?.id) === Number(contact.id)) &&
+              Number(d.due_amount ?? 0) > 0
+          )
+          .map((d) => ({ ...d, _dueAmount: Number(d.due_amount ?? 0) }))
+          .sort(sortFifo);
+        setKhataModal((prev) =>
+          prev
+            ? {
+              ...prev,
+              dueRecords: contactDues,
+              loading: false,
+            }
+            : null
         );
-        setKhataModal((prev) => prev ? { ...prev, dueRecords: contactDues, loading: false } : null);
       } else {
         const res = await api.purchaseDue.getAll({ business_id: business?.id });
         const allDues = res?.data || [];
-        const contactDues = allDues.filter(
-          (d) => Number(d.supplier_id) === Number(contact.id) || Number(d.contacts?.id) === Number(contact.id)
+        const contactDues = allDues
+          .filter(
+            (d) =>
+              (Number(d.supplier_id) === Number(contact.id) || Number(d.contacts?.id) === Number(contact.id)) &&
+              Number(d.due_amount ?? d.due ?? 0) > 0
+          )
+          .map((d) => ({ ...d, _dueAmount: Number(d.due_amount ?? d.due ?? 0) }))
+          .sort(sortFifo);
+        setKhataModal((prev) =>
+          prev
+            ? {
+              ...prev,
+              dueRecords: contactDues,
+              loading: false,
+            }
+            : null
         );
-        setKhataModal((prev) => prev ? { ...prev, dueRecords: contactDues, loading: false } : null);
       }
     } catch (_err) {
-      setKhataModal((prev) => prev ? { ...prev, loading: false, error: 'Could not load dues list.' } : null);
+      setKhataModal((prev) => (prev ? { ...prev, loading: false, error: 'Could not load dues list.' } : null));
     }
   };
 
@@ -73,103 +187,46 @@ export default function Contacts() {
     e.preventDefault();
     if (!khataModal) return;
 
-    const payAmt = Number(khataModal.amount);
+    const payAmt = Math.round(Number(khataModal.amount) * 100) / 100;
     if (!payAmt || payAmt <= 0) {
       setKhataModal((prev) => ({ ...prev, error: 'Please enter a valid amount greater than zero.' }));
       return;
     }
 
-    // ── Max cap: use the full ledger balance as the source of truth ──
-    // Math.abs because for suppliers the balance may be stored as negative (they are owed money).
-    // Remove the `outstanding > 0 &&` guard so a 0-balance contact is ALWAYS blocked.
-    const outstanding = Math.round(Math.abs(Number(balances[khataModal.contact.id] || 0)) * 100) / 100;
+    const outstanding = Math.round(Number(balances[khataModal.contact.id] || 0) * 100) / 100;
+
+    if (outstanding <= 0) {
+      setKhataModal((prev) => ({
+        ...prev,
+        error: `No outstanding balance. There is nothing to ${tab === 'customer' ? 'receive' : 'pay'} right now.`,
+      }));
+      return;
+    }
 
     if (payAmt > outstanding) {
-      if (outstanding <= 0) {
-        setKhataModal((prev) => ({
-          ...prev,
-          error: `No outstanding balance. There is nothing to ${tab === 'customer' ? 'receive' : 'pay'} right now.`,
-        }));
-      } else {
-        setKhataModal((prev) => ({
-          ...prev,
-          error: `Amount cannot exceed the outstanding balance of ${business?.currency || ''} ${outstanding.toFixed(2)}. You cannot ${tab === 'customer' ? 'receive' : 'pay'} more than what is owed.`,
-        }));
-      }
+      setKhataModal((prev) => ({
+        ...prev,
+        error: `Amount cannot exceed the outstanding balance of ${business?.currency || ''} ${outstanding.toFixed(2)}.`,
+      }));
       return;
     }
 
     setKhataModal((prev) => ({ ...prev, submitting: true, error: '' }));
 
     try {
-      let remaining = payAmt;
-      const contact = khataModal.contact;
-
-      if (tab === 'customer') {
-        const sortedDues = [...(khataModal.dueRecords || [])].sort((a, b) => a.id - b.id);
-
-        for (const sale of sortedDues) {
-          if (remaining <= 0) break;
-          const saleDue = Number(sale.due_amount || 0);
-          if (saleDue <= 0) continue;
-
-          const toPay = Math.min(saleDue, remaining);
-          const res = await api.salesDue.recordPayment({
-            saleId: sale.id,
-            amount: toPay,
-            paymentMethod: khataModal.paymentMethod || 'Cash',
-            businessId: business?.id,
-            customerId: contact.id,
-          });
-          if (res?.error) throw new Error(res.error);
-          remaining = Math.round((remaining - toPay) * 100) / 100;
-        }
-
-        if (remaining > 0) {
-          const res = await api.contacts.recordPayment({
-            contactId: contact.id,
-            amount: remaining,
-            paymentMethod: khataModal.paymentMethod || 'Cash',
-            note: khataModal.note || 'Khata Payment Adjustment',
-            businessId: business?.id,
-          });
-          if (res?.error) throw new Error(res.error);
-        }
-      } else {
-        const sortedDues = [...(khataModal.dueRecords || [])].sort((a, b) => a.id - b.id);
-
-        for (const purchase of sortedDues) {
-          if (remaining <= 0) break;
-          const pDue = Number(purchase.due_amount || 0);
-          if (pDue <= 0) continue;
-
-          const toPay = Math.min(pDue, remaining);
-          const res = await api.purchaseDue.recordPayment({
-            purchaseId: purchase.id,
-            amount: toPay,
-            paymentMethod: khataModal.paymentMethod || 'Cash',
-            paidOn: new Date().toISOString().slice(0, 10),
-          });
-          if (res?.error) throw new Error(res.error);
-          remaining = Math.round((remaining - toPay) * 100) / 100;
-        }
-
-        if (remaining > 0) {
-          const res = await api.contacts.recordPayment({
-            contactId: contact.id,
-            amount: remaining,
-            paymentMethod: khataModal.paymentMethod || 'Cash',
-            note: khataModal.note || 'Supplier Khata Payment',
-            businessId: business?.id,
-          });
-          if (res?.error) throw new Error(res.error);
-        }
-      }
+      const res = await api.contacts.settlePayment({
+        contactId: khataModal.contact.id,
+        amount: payAmt,
+        paymentMethod: khataModal.paymentMethod || 'Cash',
+        note: khataModal.note || (tab === 'customer' ? 'General Customer Receive' : 'General Supplier Payment'),
+        businessId: business?.id,
+      });
+      if (res?.error) throw new Error(res.error);
 
       setKhataModal(null);
       await load();
     } catch (err) {
-      setKhataModal((prev) => ({ ...prev, submitting: false, error: err.message || 'Payment adjustment failed.' }));
+      setKhataModal((prev) => ({ ...prev, submitting: false, error: err.message || 'Payment settlement failed.' }));
     }
   };
 
@@ -179,6 +236,8 @@ export default function Contacts() {
       loading: true,
       sales: [],
       purchases: [],
+      returnsBySaleId: {},
+      returnedTotalBySaleId: {},
       ledgerRows: [],
       productSummary: [],
       summary: { totalSales: 0, totalSalesPaid: 0, totalPurchases: 0, totalPurchasesPaid: 0, balance: 0 },
@@ -186,10 +245,11 @@ export default function Contacts() {
     });
 
     try {
-      const [salesRes, purchasesRes, ledgerRes] = await Promise.all([
+      const [salesRes, purchasesRes, ledgerRes, sellReturnsRes] = await Promise.all([
         api.sales.getAll({ business_id: business?.id, customer_id: contact.id }),
         api.purchases.getAll({ business_id: business?.id, supplier_id: contact.id }),
         api.contacts.getLedger(contact.id),
+        api.sellReturns.getAll({ business_id: business?.id }),
       ]);
 
       const salesList = (salesRes?.data || []).filter(
@@ -200,8 +260,13 @@ export default function Contacts() {
       );
       const ledgerRows = ledgerRes?.data || [];
 
-      // Fetch line items for each transaction in parallel
-      const [salesWithItems, purchasesWithItems] = await Promise.all([
+      const saleIdSet = new Set(salesList.map((s) => Number(s.id)));
+      const contactSellReturns = (sellReturnsRes?.data || []).filter((sr) =>
+        saleIdSet.has(Number(sr.sale_id))
+      );
+
+      // Fetch line items for each transaction and sell return in parallel
+      const [salesWithItems, purchasesWithItems, sellReturnsWithItems] = await Promise.all([
         Promise.all(
           salesList.map(async (sale) => {
             try {
@@ -222,7 +287,26 @@ export default function Contacts() {
             }
           })
         ),
+        Promise.all(
+          contactSellReturns.map(async (sr) => {
+            try {
+              const itemRes = await api.sellReturns.getItems(sr.id);
+              return { ...sr, items: itemRes?.data || [] };
+            } catch {
+              return { ...sr, items: [] };
+            }
+          })
+        ),
       ]);
+
+      const returnsBySaleId = {};
+      const returnedTotalBySaleId = {};
+      sellReturnsWithItems.forEach((sr) => {
+        const sid = Number(sr.sale_id);
+        if (!returnsBySaleId[sid]) returnsBySaleId[sid] = [];
+        returnsBySaleId[sid].push(sr);
+        returnedTotalBySaleId[sid] = (returnedTotalBySaleId[sid] || 0) + (Number(sr.total_amount) || 0);
+      });
 
       // Aggregate products bought/supplied
       const prodMap = {};
@@ -256,7 +340,10 @@ export default function Contacts() {
         (a, b) => (b.saleQty + b.purchaseQty) - (a.saleQty + a.purchaseQty)
       );
 
-      const totalSales = salesWithItems.reduce((acc, s) => acc + (Number(s.grand_total) || 0), 0);
+      const totalSales = salesWithItems.reduce(
+        (acc, s) => acc + Math.max(0, (Number(s.grand_total) || 0) - (returnedTotalBySaleId[Number(s.id)] || 0)),
+        0
+      );
       const totalSalesPaid = salesWithItems.reduce((acc, s) => acc + (Number(s.paid_amount) || 0), 0);
       const totalPurchases = purchasesWithItems.reduce((acc, p) => acc + (Number(p.grand_total) || 0), 0);
       const totalPurchasesPaid = purchasesWithItems.reduce((acc, p) => acc + (Number(p.advance_payment) || 0), 0);
@@ -268,6 +355,8 @@ export default function Contacts() {
         loading: false,
         sales: salesWithItems,
         purchases: purchasesWithItems,
+        returnsBySaleId,
+        returnedTotalBySaleId,
         ledgerRows,
         productSummary,
         summary: {
@@ -496,12 +585,8 @@ export default function Contacts() {
     );
   };
 
-  // columns:
-  // ID | Actions | Name | Balance | Contact | Address |
-  // CreatedBy | AddedOn | Email [| NTN | Business]
-
-  const tableColumnCount =
-    tab === 'supplier' ? 11 : 9;
+  // Active columns: ID | Actions | Name | Balance
+  const tableColumnCount = 4;
 
   return (
     <AppLayout>
@@ -695,62 +780,17 @@ export default function Contacts() {
             }}
           >
             <colgroup>
-              <col
-                style={{ width: '52px' }}
-              />
+              <col style={{ width: '80px' }} />
               {/* ID */}
 
-              <col
-                style={{ width: '220px' }}
-              />
+              <col style={{ width: '310px' }} />
               {/* Actions */}
 
-              <col
-                style={{ width: '160px' }}
-              />
-              {/* Name */}
-
-              <col
-                style={{ width: '110px' }}
-              />
-              {/* Balance */}
-
-              <col
-                style={{ width: '130px' }}
-              />
-              {/* Contact */}
-
-              <col
-                style={{ width: '70px' }}
-              />
-              {/* Address */}
-
-              <col
-                style={{ width: '110px' }}
-              />
-              {/* Created by */}
-
-              <col
-                style={{ width: '100px' }}
-              />
-              {/* Added on */}
-
               <col />
-              {/* Email — takes remaining space */}
+              {/* Name — stretches across remaining full screen width */}
 
-              {tab === 'supplier' && (
-                <col
-                  style={{ width: '110px' }}
-                />
-              )}
-              {/* NTN */}
-
-              {tab === 'supplier' && (
-                <col
-                  style={{ width: '130px' }}
-                />
-              )}
-              {/* Business */}
+              <col style={{ width: '190px' }} />
+              {/* Balance */}
             </colgroup>
 
             <thead>
@@ -774,7 +814,7 @@ export default function Contacts() {
                   className="no-print"
                   style={{
                     padding: '8px 12px',
-                    width: '220px',
+                    width: '310px',
                   }}
                 >
                   Actions
@@ -996,14 +1036,8 @@ export default function Contacts() {
                               gap: '4px',
                               boxShadow: '0 1px 2px rgba(0,0,0,0.08)',
                             }}
-                            onClick={() => {
-                              if (tab === 'customer') {
-                                navigate(`/sales/due?customer=${encodeURIComponent(contact.name)}`);
-                              } else {
-                                navigate(`/purchases/due?supplier=${encodeURIComponent(contact.name)}`);
-                              }
-                            }}
-                            title={tab === 'customer' ? 'Receive Payment / Settle Sales Dues' : 'Pay Supplier / Settle Purchase Dues'}
+                            onClick={() => openKhataModal(contact)}
+                            title={tab === 'customer' ? 'Receive general payment (settles oldest sales first)' : 'Pay supplier (settles oldest purchases first)'}
                           >
                             💰 {tab === 'customer' ? 'Receive' : 'Pay'}
                           </button>
@@ -1021,6 +1055,21 @@ export default function Contacts() {
                             title="View Khata Statement / History"
                           >
                             📜 Ledger
+                          </button>
+
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{
+                              fontSize: '11px',
+                              padding: '5px 8px',
+                              whiteSpace: 'nowrap',
+                              cursor: 'pointer',
+                            }}
+                            onClick={() => openPaymentHistoryModal(contact)}
+                            title={tab === 'customer' ? 'View Payment Receive History' : 'View Supplier Payment History'}
+                          >
+                            🕒 History
                           </button>
 
                           {canEdit && (
@@ -1063,14 +1112,8 @@ export default function Contacts() {
                       >
                         <button
                           type="button"
-                          onClick={() => {
-                            if (tab === 'customer') {
-                              navigate(`/sales/due?customer=${encodeURIComponent(contact.name)}`);
-                            } else {
-                              navigate(`/purchases/due?supplier=${encodeURIComponent(contact.name)}`);
-                            }
-                          }}
-                          title={tab === 'customer' ? 'Click to navigate to remaining dues & pending payments for this customer' : 'Click to navigate to remaining dues & pending payments for this supplier'}
+                          onClick={() => openKhataModal(contact)}
+                          title={tab === 'customer' ? 'Click to receive payment & settle oldest sales first' : 'Click to pay supplier & settle oldest purchases first'}
                           style={{
                             background: (balances[contact.id] || 0) !== 0 ? 'rgba(16, 185, 129, 0.08)' : 'transparent',
                             border: (balances[contact.id] || 0) !== 0 ? '1px dashed #10b981' : 'none',
@@ -1278,14 +1321,6 @@ export default function Contacts() {
                         )}
                       </strong>
                     </td>
-
-                    <td
-                      colSpan={
-                        tab === 'supplier'
-                          ? 7
-                          : 5
-                      }
-                    ></td>
                   </tr>
                 )}
             </tbody>
@@ -1518,12 +1553,16 @@ export default function Contacts() {
               </span>
             </div>
 
-            {khataModal.dueRecords?.length > 0 && (
+            {khataModal.loading ? (
+              <div style={{ padding: '12px 0', fontSize: 12.5, color: 'var(--navy-muted)', marginBottom: 12 }}>
+                Loading pending {tab === 'customer' ? 'sales' : 'purchases'}…
+              </div>
+            ) : khataModal.dueRecords?.length > 0 && (
               <div style={{ marginBottom: '16px' }}>
                 <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--navy-700)', marginBottom: '6px' }}>
-                  Unsettled Invoices / Dues:
+                  Pending {tab === 'customer' ? 'Sales' : 'Purchases'} (Settled Oldest First — First Come, First Served):
                 </div>
-                <div style={{ maxHeight: '140px', overflowY: 'auto', border: '1px solid var(--navy-border)', borderRadius: '6px' }}>
+                <div style={{ maxHeight: '160px', overflowY: 'auto', border: '1px solid var(--navy-border)', borderRadius: '6px' }}>
                   <table style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse' }}>
                     <thead>
                       <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--navy-border)', textAlign: 'left' }}>
@@ -1531,21 +1570,65 @@ export default function Contacts() {
                         <th style={{ padding: '6px 8px' }}>Date</th>
                         <th style={{ padding: '6px 8px', textAlign: 'right' }}>Total</th>
                         <th style={{ padding: '6px 8px', textAlign: 'right' }}>Due</th>
+                        <th style={{ padding: '6px 8px', textAlign: 'right' }}>Applied</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {khataModal.dueRecords.map((r) => (
-                        <tr key={r.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                          <td style={{ padding: '6px 8px', fontWeight: 600 }}>#{r.id}</td>
-                          <td style={{ padding: '6px 8px' }}>{r.sale_date || r.purchase_date || '—'}</td>
-                          <td style={{ padding: '6px 8px', textAlign: 'right' }}>
-                            {business?.currency} {Number(r.grand_total || 0).toFixed(2)}
-                          </td>
-                          <td style={{ padding: '6px 8px', textAlign: 'right', fontWeight: 700, color: '#e05252' }}>
-                            {business?.currency} {Number(r.due_amount || 0).toFixed(2)}
-                          </td>
-                        </tr>
-                      ))}
+                      {(() => {
+                        let simRemaining = Math.max(0, Math.round((Number(khataModal.amount) || 0) * 100) / 100);
+                        return khataModal.dueRecords.map((r) => {
+                          const dueAmt = Number(r._dueAmount ?? r.due_amount ?? r.due ?? 0);
+                          const applied = simRemaining > 0 ? Math.round(Math.min(dueAmt, simRemaining) * 100) / 100 : 0;
+                          simRemaining = Math.round((simRemaining - applied) * 100) / 100;
+                          const leftAfter = Math.max(0, Math.round((dueAmt - applied) * 100) / 100);
+
+                          const rawDate = r.sale_date || r.purchase_date;
+                          let formattedDate = '—';
+                          if (rawDate) {
+                            const isoMatch = String(rawDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
+                            if (isoMatch) {
+                              formattedDate = `${isoMatch[3]}-${isoMatch[2]}-${isoMatch[1]}`;
+                            } else {
+                              const d = new Date(rawDate);
+                              if (!Number.isNaN(d.getTime())) {
+                                const dd = String(d.getDate()).padStart(2, '0');
+                                const mm = String(d.getMonth() + 1).padStart(2, '0');
+                                formattedDate = `${dd}-${mm}-${d.getFullYear()}`;
+                              } else {
+                                formattedDate = rawDate;
+                              }
+                            }
+                          }
+
+                          return (
+                            <tr key={r.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                              <td style={{ padding: '6px 8px', fontWeight: 600 }}>#{r.id}</td>
+                              <td style={{ padding: '6px 8px' }}>{formattedDate}</td>
+                              <td style={{ padding: '6px 8px', textAlign: 'right' }}>
+                                {business?.currency} {Number(r.grand_total || 0).toFixed(2)}
+                              </td>
+                              <td style={{ padding: '6px 8px', textAlign: 'right', fontWeight: 700, color: '#e05252' }}>
+                                {business?.currency} {dueAmt.toFixed(2)}
+                              </td>
+                              <td style={{ padding: '6px 8px', textAlign: 'right', fontWeight: 600 }}>
+                                {applied > 0 ? (
+                                  leftAfter === 0 ? (
+                                    <span style={{ color: '#059669' }}>
+                                      {business?.currency} {applied.toFixed(2)} (Settled)
+                                    </span>
+                                  ) : (
+                                    <span style={{ color: '#2563eb' }}>
+                                      {business?.currency} {applied.toFixed(2)} ({leftAfter.toFixed(2)} left)
+                                    </span>
+                                  )
+                                ) : (
+                                  <span className="muted">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        });
+                      })()}
                     </tbody>
                   </table>
                 </div>
@@ -1558,7 +1641,7 @@ export default function Contacts() {
                   <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                     Amount to {tab === 'customer' ? 'Receive' : 'Pay'} ({business?.currency || 'PKR'}) *
                     {(() => {
-                      const outstanding = Math.round(Math.abs(Number(balances[khataModal.contact.id] || 0)) * 100) / 100;
+                      const outstanding = Math.round(Number(balances[khataModal.contact.id] || 0) * 100) / 100;
                       return outstanding > 0 ? (
                         <span style={{ fontWeight: 400, color: 'var(--navy-muted)', marginLeft: 6 }}>
                           Max: {business?.currency} {outstanding.toFixed(2)}
@@ -1572,16 +1655,16 @@ export default function Contacts() {
                   </label>
                   <input
                     type="number"
-                    step="0.01"
-                    min="0.01"
-                    max={Math.round(Math.abs(Number(balances[khataModal.contact.id] || 0)) * 100) / 100 || 0}
+                    step="1"
+                    min="0"
+                    max={Math.max(0, Math.round(Number(balances[khataModal.contact.id] || 0) * 100) / 100)}
                     required
                     autoFocus
                     placeholder="Enter payment amount"
                     value={khataModal.amount}
                     onChange={(e) => {
                       const val = e.target.value;
-                      const outstanding = Math.round(Math.abs(Number(balances[khataModal.contact.id] || 0)) * 100) / 100;
+                      const outstanding = Math.max(0, Math.round(Number(balances[khataModal.contact.id] || 0) * 100) / 100);
                       // Clamp to outstanding max (also blocks entry when outstanding = 0)
                       if (Number(val) > outstanding) {
                         setKhataModal((prev) => ({ ...prev, amount: outstanding > 0 ? String(outstanding) : '' }));
@@ -1913,43 +1996,114 @@ export default function Contacts() {
 
                           const pushTransaction = ({ key, tx, date, priceKey, paid }) => {
                             srNo += 1;
-                            const total = Number(tx.grand_total) || 0;
-                            const due = Math.max(0, total - paid);
-                            const items = tx.items && tx.items.length > 0 ? tx.items : [null];
+                            const isSale = key === 'sale';
+                            const saleReturns = isSale ? (ledgerModal.returnsBySaleId?.[Number(tx.id)] || []) : [];
+                            const returnedAmt = isSale ? Number(ledgerModal.returnedTotalBySaleId?.[Number(tx.id)] || 0) : 0;
+                            const total = Math.max(0, (Number(tx.grand_total) || 0) - returnedAmt);
+                            const due = isSale && tx.due_amount != null
+                              ? Math.max(0, Number(tx.due_amount))
+                              : Math.max(0, total - paid);
 
-                            items.forEach((it, iIdx) => {
+                            const soldItems = (tx.items && tx.items.length > 0 ? tx.items : [null]).map((it) => ({
+                              _kind: isSale ? 'sold' : 'purchased',
+                              _date: date,
+                              item: it,
+                            }));
+
+                            const returnedItems = [];
+                            saleReturns.forEach((sr) => {
+                              const rDate = fmtDate(sr.return_date || sr.created_at);
+                              (sr.items || []).forEach((sri) => {
+                                returnedItems.push({
+                                  _kind: 'returned',
+                                  _date: rDate,
+                                  item: sri,
+                                });
+                              });
+                            });
+
+                            const combinedRows = [...soldItems, ...returnedItems];
+
+                            combinedRows.forEach((entry, iIdx) => {
                               const isFirst = iIdx === 0;
-                              const isLast = iIdx === items.length - 1;
-                              const bg = rowNo % 2 === 0 ? '#fff' : '#f3f4f6';
+                              const isLast = iIdx === combinedRows.length - 1;
+                              const isReturnedRow = entry._kind === 'returned';
+                              const bg = isReturnedRow
+                                ? '#fef2f2'
+                                : (rowNo % 2 === 0 ? '#fff' : '#f3f4f6');
                               rowNo += 1;
 
+                              const it = entry.item;
                               let qty = 0;
                               let price = 0;
+                              let itemName = 'No line items recorded';
+
                               if (it) {
-                                qty = Number(it.quantity) || 0;
-                                price = Number(it[priceKey]) || 0;
+                                if (isReturnedRow) {
+                                  qty = Number(it.quantity_returned) || 0;
+                                  const retTotal = Number(it.amount) || 0;
+                                  price = qty > 0 ? -(retTotal / qty) : -retTotal;
+                                  itemName =
+                                    it.sale_items?.products?.name ||
+                                    it.product_name ||
+                                    `Product #${it.sale_items?.product_id || it.product_id || ''}`;
+                                } else {
+                                  qty = Number(it.quantity) || 0;
+                                  price = Number(it[priceKey]) || 0;
+                                  itemName = it.products?.name || it.product_name || `Product #${it.product_id}`;
+                                }
                               }
 
                               tableRows.push(
                                 <tr
-                                  key={`${key}-${tx.id}-${iIdx}`}
+                                  key={`${key}-${tx.id}-${entry._kind}-${iIdx}`}
                                   style={{
                                     background: bg,
                                     borderBottom: isLast ? '1.5px solid #000' : '1px solid #e2e8f0',
                                   }}
                                 >
                                   <td style={{ ...cell, fontWeight: 700 }}>{isFirst ? srNo : ''}</td>
-                                  <td style={{ ...cell, whiteSpace: 'nowrap' }}>{isFirst ? date : ''}</td>
-                                  <td style={{ ...cell, color: it ? '#1e293b' : '#94a3b8', fontStyle: it ? 'normal' : 'italic' }}>
-                                    {it
-                                      ? (it.products?.name || it.product_name || `Product #${it.product_id}`)
-                                      : 'No line items recorded'}
+                                  <td style={{ ...cell, whiteSpace: 'nowrap' }}>
+                                    {isFirst ? date : (isReturnedRow ? entry._date : '')}
                                   </td>
-                                  <td style={{ ...cell, textAlign: 'center', fontWeight: 600 }}>
-                                    {it ? (qty % 1 === 0 ? qty : qty.toFixed(2)) : ''}
+                                  <td style={{ ...cell, color: it ? '#1e293b' : '#94a3b8', fontStyle: it ? 'normal' : 'italic' }}>
+                                    <span>{itemName}</span>
+                                    {it && isSale && isReturnedRow && (
+                                      <span
+                                        style={{
+                                          marginLeft: 6,
+                                          padding: '1px 6px',
+                                          borderRadius: 4,
+                                          fontSize: 10.5,
+                                          fontWeight: 700,
+                                          background: '#fee2e2',
+                                          color: '#991b1b',
+                                          verticalAlign: 'middle',
+                                        }}
+                                      >
+                                        Returned
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td
+                                    style={{
+                                      ...cell,
+                                      textAlign: 'center',
+                                      fontWeight: 600,
+                                      color: isReturnedRow ? '#b91c1c' : 'inherit',
+                                    }}
+                                  >
+                                    {it ? `${isReturnedRow ? '-' : ''}${qty % 1 === 0 ? qty : qty.toFixed(2)}` : ''}
                                   </td>
                                   <td style={{ ...cell, textAlign: 'center', color: '#475569' }}>{it ? 'Pcs' : ''}</td>
-                                  <td style={num}>{it ? price.toFixed(2) : ''}</td>
+                                  <td
+                                    style={{
+                                      ...num,
+                                      color: isReturnedRow ? '#b91c1c' : 'inherit',
+                                    }}
+                                  >
+                                    {it ? price.toFixed(2) : ''}
+                                  </td>
                                   <td style={{ ...num, fontWeight: 700 }}>{isLast ? total.toFixed(2) : ''}</td>
                                   <td style={{ ...num, fontWeight: 700, color: '#059669' }}>{isLast ? paid.toFixed(2) : ''}</td>
                                   <td
@@ -2132,6 +2286,128 @@ export default function Contacts() {
                 </>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {paymentHistoryModal && (
+        <div
+          className="modal-backdrop no-print"
+          onClick={() => setPaymentHistoryModal(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(19, 26, 51, 0.65)',
+            backdropFilter: 'blur(2px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9999,
+            padding: '16px',
+          }}
+        >
+          <div
+            className="card"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 'min(860px, 95vw)',
+              maxHeight: '90vh',
+              overflowY: 'auto',
+              padding: '24px',
+              background: '#fff',
+              borderRadius: '8px',
+              boxShadow: '0 10px 25px rgba(0,0,0,0.2)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                marginBottom: '16px',
+                borderBottom: '1px solid var(--navy-border)',
+                paddingBottom: '12px',
+                gap: 10,
+              }}
+            >
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18, color: 'var(--navy-900)' }}>
+                  🕒 Payment History — {paymentHistoryModal.contact.name}
+                </h2>
+                <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
+                  {paymentHistoryModal.contact.contact_type === 'supplier' ? 'Supplier Payments Paid' : 'Customer Payments Received'} • Current Balance:{' '}
+                  <strong style={{ color: (balances[paymentHistoryModal.contact.id] || 0) > 0 ? '#b91c1c' : '#059669' }}>
+                    {business?.currency} {Number(balances[paymentHistoryModal.contact.id] || 0).toFixed(2)}
+                  </strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setPaymentHistoryModal(null)}
+              >
+                ✕ Close
+              </button>
+            </div>
+
+            {paymentHistoryModal.error && (
+              <div style={{ color: '#e05252', fontSize: 13, padding: '8px 12px', background: '#fff1f2', borderRadius: 6, marginBottom: 12 }}>
+                {paymentHistoryModal.error}
+              </div>
+            )}
+
+            {paymentHistoryModal.loading ? (
+              <div style={{ padding: 32, textAlign: 'center', color: 'var(--navy-muted)', fontSize: 14 }}>
+                Loading payment history…
+              </div>
+            ) : (!paymentHistoryModal.rows || paymentHistoryModal.rows.length === 0) ? (
+              <div style={{ padding: 32, textAlign: 'center', color: '#64748b', fontSize: 13.5 }}>
+                No payments recorded yet for this party.
+              </div>
+            ) : (
+              <div style={{ maxHeight: '62vh', overflowY: 'auto', border: '1px solid var(--navy-border)', borderRadius: 6 }}>
+                <table style={{ width: '100%', fontSize: 12.5, borderCollapse: 'collapse' }}>
+                  <thead>
+                    <tr style={{ background: '#1e293b', color: '#fff', textAlign: 'left', position: 'sticky', top: 0 }}>
+                      <th style={{ padding: '8px 10px', width: 42 }}>#</th>
+                      <th style={{ padding: '8px 10px', width: 175 }}>Date &amp; Time</th>
+                      <th style={{ padding: '8px 10px', width: 90 }}>Type</th>
+                      <th style={{ padding: '8px 10px', width: 110 }}>Method</th>
+                      <th style={{ padding: '8px 10px' }}>Applied To / Note</th>
+                      <th style={{ padding: '8px 10px', textAlign: 'right', width: 115 }}>Amount</th>
+                      <th style={{ padding: '8px 10px', textAlign: 'right', width: 125 }}>Balance After</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paymentHistoryModal.rows.map((p, idx) => (
+                      <tr
+                        key={p.id}
+                        style={{
+                          background: idx % 2 === 0 ? '#fff' : '#f8fafc',
+                          borderBottom: '1px solid #e2e8f0',
+                        }}
+                      >
+                        <td style={{ padding: '8px 10px', fontWeight: 700 }}>{idx + 1}</td>
+                        <td style={{ padding: '8px 10px', whiteSpace: 'nowrap' }}>
+                          {formatPaymentDateTime(p.paid_at)}
+                        </td>
+                        <td style={{ padding: '8px 10px', fontWeight: 700, color: p.payment_type === 'pay' ? '#2563eb' : '#059669' }}>
+                          {p.payment_type === 'pay' ? 'Paid' : 'Received'}
+                        </td>
+                        <td style={{ padding: '8px 10px' }}>{p.payment_method || 'Cash'}</td>
+                        <td style={{ padding: '8px 10px', color: '#334155' }}>{formatPaymentDetails(p)}</td>
+                        <td style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 700, color: '#059669', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
+                          {business?.currency} {Number(p.amount || 0).toFixed(2)}
+                        </td>
+                        <td style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 700, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', color: Number(p.balance_after || 0) > 0 ? '#b91c1c' : '#059669' }}>
+                          {p.balance_after != null ? `${business?.currency} ${Number(p.balance_after).toFixed(2)}` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}

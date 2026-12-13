@@ -29,7 +29,9 @@ function registerContactHandlers() {
   handle('contacts:softDelete', (id) => contactsRepo.softDeleteContact(id));
   handle('contacts:delete', (id) => contactsRepo.deleteContact(id));
   handle('contacts:getLedger', (id) => contactsRepo.getContactLedger(id));
+  handle('contacts:getPaymentHistory', (id) => contactsRepo.getPaymentHistory(id));
   handle('contacts:recordPayment', (payload) => contactsRepo.recordPayment(payload));
+  handle('contacts:settlePayment', (payload) => contactsRepo.settlePayment(payload));
 }
 
 module.exports = { registerContactHandlers };

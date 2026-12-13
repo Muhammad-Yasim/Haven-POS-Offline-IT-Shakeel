@@ -607,8 +607,11 @@ function createSellReturn(payload) {
 
     // 4. Contact ledger credit (min of returnTotal and due_amount)
     const dueAmount = Number(sale.due_amount || 0);
-    if (sale.customer_id && total_amount !== 0) {
-      const creditAmount = Math.min(total_amount, dueAmount);
+    const paidAmount = Number(sale.paid_amount || 0);
+    const returnTotal = Math.round(Number(total_amount || 0) * 100) / 100;
+    const creditAmount = Math.round(Math.min(returnTotal, dueAmount) * 100) / 100;
+
+    if (sale.customer_id && returnTotal !== 0) {
       if (creditAmount > 0) {
         db.prepare(`
           INSERT INTO contact_ledger
@@ -624,7 +627,7 @@ function createSellReturn(payload) {
       }
     }
 
-    // 5. Update sale status and due_amount
+    // 5. Update sale status, due_amount, and paid_amount
     // Figure out if fully returned
     // Load all items for this sale with their total returned quantities (after this new return)
     const allItems = db.prepare(`SELECT id, quantity FROM sale_items WHERE sale_id = @sale_id`).all({ sale_id });
@@ -644,15 +647,22 @@ function createSellReturn(payload) {
       }
     }
 
-    const newDue = Math.max(dueAmount - total_amount, 0);
+    // First reduce any pending due_amount; if the return exceeds due_amount (e.g. sale
+    // was already fully or partially paid), reduce paid_amount by the refunded portion.
+    const paidRefunded = Math.max(Math.round((returnTotal - creditAmount) * 100) / 100, 0);
+    const newDue = Math.max(Math.round((dueAmount - returnTotal) * 100) / 100, 0);
+    const newPaid = Math.max(Math.round((paidAmount - paidRefunded) * 100) / 100, 0);
+
     db.prepare(`
       UPDATE sales SET
-        status     = @status,
-        due_amount = @due_amount
+        status      = @status,
+        paid_amount = @paid_amount,
+        due_amount  = @due_amount
       WHERE id = @sale_id
     `).run({
-      status:     allFullyReturned ? 'returned' : 'partially_returned',
-      due_amount: newDue,
+      status:      allFullyReturned ? 'returned' : 'partially_returned',
+      paid_amount: newPaid,
+      due_amount:  newDue,
       sale_id,
     });
 
@@ -721,6 +731,17 @@ function recordSaleDuePayment({ saleId, amount, paymentMethod, businessId, custo
         contact_id:   sale.customer_id,
         reference_id: saleId,
         amount:       -Number(amount),
+      });
+
+      const { insertPaymentHistoryEntry } = require('./contacts.repo');
+      insertPaymentHistoryEntry(db, {
+        businessId: businessId || sale.business_id,
+        contactId: sale.customer_id,
+        paymentType: 'receive',
+        amount: Number(amount),
+        paymentMethod: paymentMethod || 'Cash',
+        note: `Sale #${saleId} due payment`,
+        allocations: [{ id: saleId, applied: Number(amount), remainingDue: newDue }],
       });
     }
 

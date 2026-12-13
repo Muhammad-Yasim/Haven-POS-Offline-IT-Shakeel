@@ -1,0 +1,35 @@
+Only Device ID changed
+-electron/deviceAuth.js 
+
+
+The business name in the header comment changes from "Shahzad Computers & Security" to "Earth iT Center"+banner image's alt text changes the same way.
+-src/components/PrintReportHeader.jsx (report header)
+
+
+The header banner image is different: a JPEG in Computer, a PNG in IT Shakeel + signature image is different.
+-src/lib/invoiceAssets.js (invoice images)
+
+
+The banner alt text changes from "Shahzad Computers & Security" to "Earth iT Center".
+The signature name changes from "Abdul Qayyuam" to "Raja Shakeel".
+-src/lib/printInvoice.js (invoice printing)
+
+
+The signature name changes from "ABDUL QAYYUAM" to "Raja Shakeel".
+-src/pages/contacts.jsx
+
+
+"public" folder is just changed
+
+
+
+
+
+
+-------------------------
+added this below line in electron/main.js
+	require('dotenv').config(); 
+
+added .env
+
+changed electron/config/googleOAuth.js
