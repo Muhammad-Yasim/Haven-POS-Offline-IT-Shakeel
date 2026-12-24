@@ -33,3 +33,6 @@ added this below line in electron/main.js
 added .env
 
 changed electron/config/googleOAuth.js
+
+
+I HAVE TO ADD ABOVE OR APP WILL NOT RUN FOR CLIENT

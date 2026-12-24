@@ -14,6 +14,7 @@ import EmptyState from '../components/EmptyState.jsx';
 import ConfirmDialog from '../components/ConfirmDialog.jsx';
 import { INVOICE_HEADER_DATA_URL } from '../lib/invoiceAssets.js';
 import { downloadPDF } from '../utils/pdfGenerator.js';
+import { printPaymentReceipt, printThermalPaymentReceipt } from '../lib/printInvoice.js';
 
 export default function Contacts() {
   const { business, can, profile } = useAuth();
@@ -223,8 +224,20 @@ export default function Contacts() {
       });
       if (res?.error) throw new Error(res.error);
 
-      setKhataModal(null);
+      const receiptRecord = res?.data?.paymentRecord || {
+        id: Date.now(),
+        payment_type: khataModal.contact.contact_type === 'supplier' ? 'pay' : 'receive',
+        amount: payAmt,
+        payment_method: khataModal.paymentMethod || 'Cash',
+        note: khataModal.note || (tab === 'customer' ? 'General Customer Receive' : 'General Supplier Payment'),
+        allocation_json: res?.data?.settledInvoices ? JSON.stringify(res.data.settledInvoices) : null,
+        balance_before: outstanding,
+        balance_after: Math.max(0, Math.round((outstanding - payAmt) * 100) / 100),
+        paid_at: new Date().toISOString(),
+      };
+
       await load();
+      setKhataModal((prev) => (prev ? { ...prev, submitting: false, receipt: receiptRecord } : null));
     } catch (err) {
       setKhataModal((prev) => ({ ...prev, submitting: false, error: err.message || 'Payment settlement failed.' }));
     }
@@ -1528,6 +1541,107 @@ export default function Contacts() {
               </button>
             </div>
 
+            {khataModal.receipt ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: 8,
+                    background: '#ecfdf5',
+                    border: '1px solid #10b981',
+                    color: '#065f46',
+                    fontSize: 13.5,
+                    fontWeight: 600,
+                  }}
+                >
+                  ✅ Payment recorded successfully! You can print or download the receipt now, or reprint it anytime from 🕒 History.
+                </div>
+
+                <div
+                  style={{
+                    border: '1px solid var(--navy-border)',
+                    borderRadius: 8,
+                    padding: '12px 14px',
+                    background: '#f8fafc',
+                    fontSize: 13,
+                    display: 'grid',
+                    gridTemplateColumns: '1fr 1fr',
+                    gap: '8px 16px',
+                  }}
+                >
+                  <div>
+                    <span className="muted">Date &amp; Time:</span>{' '}
+                    <strong>{formatPaymentDateTime(khataModal.receipt.paid_at)}</strong>
+                  </div>
+                  <div>
+                    <span className="muted">Method:</span>{' '}
+                    <strong>{khataModal.receipt.payment_method || 'Cash'}</strong>
+                  </div>
+                  <div>
+                    <span className="muted">{tab === 'customer' ? 'Payment Received:' : 'Amount Paid:'}</span>{' '}
+                    <strong style={{ color: '#059669' }}>
+                      {business?.currency} {Number(khataModal.receipt.amount || 0).toFixed(2)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="muted">Remaining Balance:</span>{' '}
+                    <strong style={{ color: Number(khataModal.receipt.balance_after || 0) > 0 ? '#b91c1c' : '#059669' }}>
+                      {khataModal.receipt.balance_after != null
+                        ? `${business?.currency} ${Number(khataModal.receipt.balance_after).toFixed(2)}`
+                        : '—'}
+                    </strong>
+                  </div>
+                  {khataModal.receipt.note && (
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <span className="muted">Note:</span> <strong>{khataModal.receipt.note}</strong>
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() =>
+                      printPaymentReceipt({
+                        business,
+                        party: khataModal.contact,
+                        payment: khataModal.receipt,
+                        seller: {
+                          name: [profile?.first_name, profile?.last_name].filter(Boolean).join(' ') || profile?.username || '',
+                        },
+                      })
+                    }
+                  >
+                    🖨 Normal Print / Save PDF
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() =>
+                      printThermalPaymentReceipt({
+                        business,
+                        party: khataModal.contact,
+                        payment: khataModal.receipt,
+                        seller: {
+                          name: [profile?.first_name, profile?.last_name].filter(Boolean).join(' ') || profile?.username || '',
+                        },
+                      })
+                    }
+                  >
+                    🧾 Thermal Print
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setKhataModal(null)}
+                  >
+                    ✓ Done
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
             <div
               style={{
                 background: 'var(--navy-100)',
@@ -1750,6 +1864,8 @@ export default function Contacts() {
                 </div>
               </div>
             </form>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -2310,7 +2426,7 @@ export default function Contacts() {
             className="card"
             onClick={(e) => e.stopPropagation()}
             style={{
-              width: 'min(860px, 95vw)',
+              width: 'min(980px, 96vw)',
               maxHeight: '90vh',
               overflowY: 'auto',
               padding: '24px',
@@ -2376,6 +2492,7 @@ export default function Contacts() {
                       <th style={{ padding: '8px 10px' }}>Applied To / Note</th>
                       <th style={{ padding: '8px 10px', textAlign: 'right', width: 115 }}>Amount</th>
                       <th style={{ padding: '8px 10px', textAlign: 'right', width: 125 }}>Balance After</th>
+                      <th style={{ padding: '8px 10px', textAlign: 'center', width: 155 }}>Receipt</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2401,6 +2518,46 @@ export default function Contacts() {
                         </td>
                         <td style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 700, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', color: Number(p.balance_after || 0) > 0 ? '#b91c1c' : '#059669' }}>
                           {p.balance_after != null ? `${business?.currency} ${Number(p.balance_after).toFixed(2)}` : '—'}
+                        </td>
+                        <td style={{ padding: '6px 8px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: 5 }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              style={{ fontSize: '11px', padding: '4px 7px' }}
+                              onClick={() =>
+                                printPaymentReceipt({
+                                  business,
+                                  party: paymentHistoryModal.contact,
+                                  payment: p,
+                                  seller: {
+                                    name: [p.first_name, p.last_name].filter(Boolean).join(' ') || p.username || '',
+                                  },
+                                })
+                              }
+                              title="Normal Print / Save PDF Receipt"
+                            >
+                              🖨 Print
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              style={{ fontSize: '11px', padding: '4px 7px' }}
+                              onClick={() =>
+                                printThermalPaymentReceipt({
+                                  business,
+                                  party: paymentHistoryModal.contact,
+                                  payment: p,
+                                  seller: {
+                                    name: [p.first_name, p.last_name].filter(Boolean).join(' ') || p.username || '',
+                                  },
+                                })
+                              }
+                              title="80mm Thermal Receipt Print"
+                            >
+                              🧾 Thermal
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}

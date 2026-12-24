@@ -814,3 +814,492 @@ function buildInvoiceHtml({ documentType, business, party, seller, invoiceNumber
 </body>
 </html>`;
 }
+
+// ---------------------------------------------------------------------------
+// Payment Receipt / Voucher (Normal A4 + Thermal 80mm) — matches invoice header
+// ---------------------------------------------------------------------------
+
+function formatPaymentReceiptDateTime(isoStr, timeZone) {
+  if (!isoStr) return '';
+  const d = new Date(isoStr);
+  if (isNaN(d.getTime())) return String(isoStr);
+  try {
+    return d.toLocaleString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+      ...(timeZone ? { timeZone } : {}),
+    });
+  } catch {
+    return d.toLocaleString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+  }
+}
+
+function parsePaymentAllocations(allocationJson, paymentType) {
+  if (!allocationJson) return [];
+  try {
+    const arr = JSON.parse(allocationJson);
+    if (!Array.isArray(arr)) return [];
+    const prefix = paymentType === 'pay' ? 'Purchase' : 'Sale';
+    return arr.map((a) => ({
+      ref: a.id ? `${prefix} #${a.id}` : (a.label || 'General / Opening Balance'),
+      applied: Number(a.applied || 0),
+      remainingDue: a.remainingDue != null ? Number(a.remainingDue) : null,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function printPaymentReceipt({ business = {}, party = {}, payment = {}, seller = {} } = {}) {
+  const currency = business?.currency || 'Rs';
+  const isSupplier = payment?.payment_type === 'pay' || party?.contact_type === 'supplier';
+  const docTitle = isSupplier ? 'SUPPLIER PAYMENT VOUCHER' : 'PAYMENT RECEIPT';
+  const receiptNo = payment?.id ? `PAY-${payment.id}` : 'PAY';
+  const dateTimeText = formatPaymentReceiptDateTime(payment?.paid_at || new Date().toISOString(), business?.time_zone);
+  const amount = Number(payment?.amount || 0);
+  const balBefore = payment?.balance_before != null ? Number(payment.balance_before) : null;
+  const balAfter = payment?.balance_after != null ? Number(payment.balance_after) : null;
+  const method = payment?.payment_method || 'Cash';
+  const noteText = (payment?.note || '').trim();
+  const allocations = parsePaymentAllocations(payment?.allocation_json, payment?.payment_type);
+
+  const fmtMoney = (n) =>
+    `${currency} ${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  const pdfFileName =
+    `${docTitle}_${receiptNo}_${party?.name || 'Party'}`
+      .replace(/[^a-z0-9_-]+/gi, '_')
+      .replace(/_+$/, '') + '.pdf';
+
+  const allocationRows = allocations.length > 0
+    ? allocations
+        .map(
+          (a, i) => `
+          <tr>
+            <td style="text-align:center;">${i + 1}</td>
+            <td>${esc(a.ref)}</td>
+            <td style="text-align:right;">${esc(fmtMoney(a.applied))}</td>
+            <td style="text-align:right;">${a.remainingDue != null ? esc(fmtMoney(a.remainingDue)) : '—'}</td>
+          </tr>`
+        )
+        .join('')
+    : `
+      <tr>
+        <td style="text-align:center;">1</td>
+        <td>${isSupplier ? 'Payment Paid to Supplier' : 'Payment Received from Customer'}</td>
+        <td style="text-align:right;">${esc(fmtMoney(amount))}</td>
+        <td style="text-align:right;">${balAfter != null ? esc(fmtMoney(balAfter)) : '—'}</td>
+      </tr>`;
+
+  const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>${esc(docTitle)} #${esc(receiptNo)}</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+<style>
+  @page {
+    size: A4 portrait;
+    margin: 8mm 12mm;
+  }
+  * {
+    box-sizing: border-box;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    color-adjust: exact !important;
+  }
+  body {
+    font-family: Arial, 'Helvetica Neue', Helvetica, sans-serif;
+    color: #000;
+    margin: 0;
+    padding: 10px;
+    background: #fff;
+  }
+  .invoice-action-bar {
+    max-width: 740px;
+    margin: 0 auto 10px auto;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .invoice-action-bar button {
+    border: 0;
+    border-radius: 5px;
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .invoice-save-button {
+    background: #2563eb;
+    color: #fff;
+  }
+  .invoice-print-button {
+    background: #e5e7eb;
+    color: #111827;
+  }
+  .receipt-page {
+    max-width: 740px;
+    margin: 0 auto;
+  }
+  .header-banner {
+    width: 100%;
+    margin: 0 0 4px 0;
+  }
+  .header-banner img {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+  .doc-title {
+    text-align: center;
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: #000;
+    text-transform: uppercase;
+    margin: 8px 0 14px 0;
+  }
+  .meta-grid {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    margin-bottom: 14px;
+    padding: 0 2px;
+  }
+  .bill-to-col { text-align: left; }
+  .bill-to-label { font-size: 14px; font-weight: 700; color: #000; margin-bottom: 2px; }
+  .customer-name { font-size: 16px; font-weight: 800; color: #000; }
+  .customer-address, .customer-phone { font-size: 13.5px; color: #1f2937; margin-top: 1px; }
+  .order-meta-col { text-align: right; }
+  .order-number { font-size: 20px; font-weight: 800; color: #000; letter-spacing: 0.02em; }
+  .order-date { font-size: 13.5px; font-weight: 600; color: #000; margin-top: 2px; }
+  table.items-table { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
+  table.items-table th {
+    background: #000 !important;
+    color: #fff !important;
+    padding: 8px 10px;
+    font-size: 14px;
+    font-weight: 700;
+    border: none;
+    letter-spacing: 0.02em;
+  }
+  table.items-table td {
+    padding: 7px 10px;
+    font-size: 14px;
+    font-weight: 600;
+    border-bottom: 1px solid #e5e7eb;
+    color: #000;
+  }
+  .bottom-section {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    margin-top: 8px;
+    padding: 0 2px;
+  }
+  .please-note-col { flex: 1 1 52%; max-width: 54%; }
+  .please-note-title {
+    font-size: 13.5px;
+    font-weight: 800;
+    color: #000;
+    border-bottom: 1px solid #94a3b8;
+    padding-bottom: 2px;
+    margin-bottom: 5px;
+  }
+  .sale-note-box {
+    margin-top: 6px;
+    font-size: 13px;
+    color: #111827;
+    line-height: 1.5;
+  }
+  .totals-and-sig-col {
+    flex: 0 0 44%;
+    max-width: 46%;
+    display: flex;
+    flex-direction: column;
+  }
+  .totals-box { width: 100%; display: flex; flex-direction: column; }
+  .subtotal-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 14px;
+    font-weight: 700;
+    color: #000;
+    padding: 4px 6px;
+  }
+  .grand-total-row {
+    background: #000 !important;
+    color: #fff !important;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 15.5px;
+    font-weight: 800;
+    padding: 8px 10px;
+    margin-top: 4px;
+    border-radius: 1px;
+  }
+  .signature-box {
+    margin-top: 24px;
+    text-align: right;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+  }
+  .sig-image { height: 48px; width: auto; object-fit: contain; margin-bottom: 2px; display: block; }
+  .sig-name { font-size: 13.5px; font-weight: 800; color: #000; }
+  .sig-title { font-size: 12px; color: #4b5563; }
+  @media print {
+    body { padding: 0; }
+    .invoice-action-bar { display: none !important; }
+  }
+</style>
+</head>
+<body>
+  <div class="invoice-action-bar">
+    <button type="button" class="invoice-save-button" id="savePdfBtn" onclick="savePdf()">💾 Save to Computer</button>
+    <button type="button" class="invoice-print-button" onclick="window.print()">🖨 Print</button>
+  </div>
+  <div class="receipt-page">
+    <div class="header-banner">
+      <img src="${INVOICE_HEADER_DATA_URL}" alt="Earth iT Center" />
+    </div>
+
+    <div class="doc-title">${esc(docTitle)}</div>
+
+    <div class="meta-grid">
+      <div class="bill-to-col">
+        <div class="bill-to-label">${isSupplier ? 'Paid To' : 'Received From'}</div>
+        <div class="customer-name">${esc(party?.name || 'Party')}</div>
+        ${party?.address ? `<div class="customer-address">${esc(party.address)}</div>` : ''}
+        ${party?.contact_number ? `<div class="customer-phone">${esc(party.contact_number)}</div>` : ''}
+      </div>
+      <div class="order-meta-col">
+        <div class="order-number">${esc(receiptNo)}</div>
+        <div class="order-date">${esc(dateTimeText)}</div>
+        <div class="order-date">Method: ${esc(method)}</div>
+      </div>
+    </div>
+
+    <table class="items-table">
+      <thead>
+        <tr>
+          <th style="text-align:center; width:60px;">Sr No.</th>
+          <th style="text-align:left;">Reference / Settlement</th>
+          <th style="text-align:right; width:145px;">Amount Applied</th>
+          <th style="text-align:right; width:145px;">Invoice Balance</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${allocationRows}
+      </tbody>
+    </table>
+
+    <div class="bottom-section">
+      <div class="please-note-col">
+        <div class="please-note-title">Payment Details</div>
+        <div class="sale-note-box"><strong>Date &amp; Time:</strong> ${esc(dateTimeText)}</div>
+        <div class="sale-note-box"><strong>Payment Method:</strong> ${esc(method)}</div>
+        ${noteText ? `<div class="sale-note-box"><strong>Note:</strong> ${esc(noteText)}</div>` : ''}
+        ${seller?.name ? `<div class="sale-note-box"><strong>Recorded By:</strong> ${esc(seller.name)}</div>` : ''}
+      </div>
+
+      <div class="totals-and-sig-col">
+        <div class="totals-box">
+          ${balBefore != null ? `
+          <div class="subtotal-row">
+            <span>Previous Balance</span>
+            <span>${esc(fmtMoney(balBefore))}</span>
+          </div>` : ''}
+          <div class="subtotal-row">
+            <span>${isSupplier ? 'Amount Paid' : 'Payment Received'}</span>
+            <span>${esc(fmtMoney(amount))}</span>
+          </div>
+          <div class="grand-total-row">
+            <span>Remaining Balance</span>
+            <span>${balAfter != null ? esc(fmtMoney(balAfter)) : '—'}</span>
+          </div>
+        </div>
+
+        <div class="signature-box">
+          <img src="${INVOICE_SIGNATURE_DATA_URL}" alt="Signature" class="sig-image" />
+          <div class="sig-name">Raja Shakeel</div>
+          <div class="sig-title">Signature</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    window.onload = function () { window.focus(); };
+    function savePdf() {
+      if (typeof html2pdf === 'undefined') {
+        alert('PDF library could not load. Please check your internet connection.');
+        return;
+      }
+      var btn = document.getElementById('savePdfBtn');
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
+      html2pdf()
+        .set({
+          margin: [8, 12, 8, 12],
+          filename: ${JSON.stringify(pdfFileName)},
+          image: { type: 'jpeg', quality: 0.98 },
+          html2canvas: { scale: 2, useCORS: true },
+          jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
+        })
+        .from(document.querySelector('.receipt-page'))
+        .save()
+        .then(function () {
+          btn.disabled = false;
+          btn.textContent = '💾 Save to Computer';
+        });
+    }
+  </script>
+</body>
+</html>`;
+
+  let printWindow = null;
+  try {
+    printWindow = window.open('', '_blank', 'width=850,height=1100');
+  } catch (_e) {
+    printWindow = null;
+  }
+
+  if (printWindow && printWindow.document) {
+    printWindow.document.open();
+    printWindow.document.write(html);
+    printWindow.document.close();
+  } else {
+    printViaIframe(html);
+  }
+}
+
+export function printThermalPaymentReceipt({ business = {}, party = {}, payment = {}, seller = {} } = {}) {
+  const currency = business?.currency || 'Rs';
+  const isSupplier = payment?.payment_type === 'pay' || party?.contact_type === 'supplier';
+  const docTitle = isSupplier ? 'SUPPLIER PAYMENT' : 'PAYMENT RECEIPT';
+  const receiptNo = payment?.id ? `PAY-${payment.id}` : 'PAY';
+  const dateTimeText = formatPaymentReceiptDateTime(payment?.paid_at || new Date().toISOString(), business?.time_zone);
+  const amount = Number(payment?.amount || 0);
+  const balBefore = payment?.balance_before != null ? Number(payment.balance_before) : null;
+  const balAfter = payment?.balance_after != null ? Number(payment.balance_after) : null;
+  const method = payment?.payment_method || 'Cash';
+  const noteText = (payment?.note || '').trim();
+  const allocations = parsePaymentAllocations(payment?.allocation_json, payment?.payment_type);
+
+  const fmtMoney = (n) => `${currency} ${Number(n || 0).toFixed(2)}`;
+
+  const allocHtml = allocations.length > 0
+    ? allocations
+        .map(
+          (a) => `
+          <tr>
+            <td class="th-item-name">${esc(a.ref)}</td>
+            <td class="th-item-vals"><span>${esc(fmtMoney(a.applied))}</span></td>
+          </tr>`
+        )
+        .join('')
+    : '';
+
+  const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>${esc(docTitle)} #${esc(receiptNo)}</title>
+<style>
+  @page {
+    size: 80mm auto;
+    margin: 4mm 4mm;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'Courier New', Courier, monospace;
+    font-size: 12px;
+    color: #000;
+    width: 72mm;
+    padding: 0;
+  }
+  .th-header-banner { width: 100%; margin-bottom: 4px; }
+  .th-header-banner img { width: 100%; height: auto; display: block; }
+  .th-divider { border: none; border-top: 1px dashed #000; margin: 4px 0; }
+  .th-divider-solid { border: none; border-top: 1px solid #000; margin: 4px 0; }
+  .th-doc-title { font-size: 14px; font-weight: bold; text-align: center; text-transform: uppercase; letter-spacing: 0.06em; margin: 3px 0; }
+  .th-meta { font-size: 11.5px; margin-bottom: 2px; display: flex; justify-content: space-between; gap: 6px; }
+  .th-meta-label { color: #333; white-space: nowrap; }
+  .th-items { width: 100%; border-collapse: collapse; margin: 3px 0; }
+  .th-item-name { font-size: 11.5px; padding: 2px 0; vertical-align: top; }
+  .th-item-vals { font-size: 11.5px; text-align: right; vertical-align: top; white-space: nowrap; padding: 2px 0; font-weight: bold; }
+  .th-totals { width: 100%; border-collapse: collapse; margin-top: 3px; }
+  .th-tot-label { font-size: 11.5px; text-transform: uppercase; color: #333; padding: 2px 0; }
+  .th-tot-value { font-size: 12.5px; font-weight: bold; text-align: right; padding: 2px 0; }
+  tr.th-grand .th-tot-label,
+  tr.th-grand .th-tot-value { font-size: 14px; font-weight: bold; border-top: 1px solid #000; padding-top: 3px; }
+  .th-note { font-size: 11.5px; margin-top: 3px; word-break: break-word; }
+  .th-footer { font-size: 11.5px; text-align: center; color: #333; margin-top: 6px; font-style: italic; }
+  @media print { body { width: 72mm; } }
+</style>
+</head>
+<body>
+  <div class="th-header-banner">
+    <img src="${INVOICE_HEADER_DATA_URL}" alt="${esc(business?.name || business?.business_name || 'Header')}" />
+  </div>
+
+  <hr class="th-divider-solid" />
+  <div class="th-doc-title">${esc(docTitle)}</div>
+  <hr class="th-divider" />
+
+  <div class="th-meta"><span class="th-meta-label">${isSupplier ? 'Supplier:' : 'Customer:'}</span><span>${esc(party?.name || 'Party')}</span></div>
+  ${party?.contact_number ? `<div class="th-meta"><span class="th-meta-label">Phone:</span><span>${esc(party.contact_number)}</span></div>` : ''}
+  <div class="th-meta"><span class="th-meta-label">Receipt #:</span><span>${esc(receiptNo)}</span></div>
+  <div class="th-meta"><span class="th-meta-label">Date:</span><span>${esc(dateTimeText)}</span></div>
+  <div class="th-meta"><span class="th-meta-label">Method:</span><span>${esc(method)}</span></div>
+  ${seller?.name ? `<div class="th-meta"><span class="th-meta-label">By:</span><span>${esc(seller.name)}</span></div>` : ''}
+
+  ${allocHtml ? `<hr class="th-divider" /><table class="th-items"><tbody>${allocHtml}</tbody></table>` : ''}
+
+  <hr class="th-divider" />
+  <table class="th-totals">
+    <tbody>
+      ${balBefore != null ? `
+      <tr>
+        <td class="th-tot-label">Prev. Balance</td>
+        <td class="th-tot-value">${esc(fmtMoney(balBefore))}</td>
+      </tr>` : ''}
+      <tr>
+        <td class="th-tot-label">${isSupplier ? 'Amount Paid' : 'Received'}</td>
+        <td class="th-tot-value">${esc(fmtMoney(amount))}</td>
+      </tr>
+      <tr class="th-grand">
+        <td class="th-tot-label">Rem. Balance</td>
+        <td class="th-tot-value">${balAfter != null ? esc(fmtMoney(balAfter)) : '—'}</td>
+      </tr>
+    </tbody>
+  </table>
+
+  ${noteText ? `<hr class="th-divider" /><div class="th-note"><strong>Note:</strong> ${esc(noteText)}</div>` : ''}
+
+  <hr class="th-divider" />
+  <div class="th-footer">★ Thank you ★</div>
+
+  <script>
+    window.onload = function () { window.focus(); window.print(); };
+  </script>
+</body>
+</html>`;
+
+  printViaIframe(html);
+}

@@ -530,7 +530,7 @@ function settlePayment({ contactId, amount, paymentMethod, note, businessId }) {
       allocations.push({ id: null, applied: remaining, label: 'Opening / General Balance' });
     }
 
-    insertPaymentHistoryEntry(db, {
+    const paymentId = insertPaymentHistoryEntry(db, {
       businessId: bizId,
       contactId: cId,
       paymentType: contact.contact_type === 'supplier' ? 'pay' : 'receive',
@@ -542,11 +542,16 @@ function settlePayment({ contactId, amount, paymentMethod, note, businessId }) {
       balanceAfter: Math.round((outstanding - payAmount) * 100) / 100,
     });
 
+    const paymentRecord = paymentId
+      ? db.prepare('SELECT * FROM contact_payments WHERE id = ?').get(paymentId)
+      : null;
+
     return {
       contactId: cId,
       totalPaid: payAmount,
       settledInvoices,
       unlinkedApplied: remaining,
+      paymentRecord,
     };
   });
 }

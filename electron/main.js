@@ -14,6 +14,8 @@
  *   5. Send 'setup-required' to the renderer if no business exists yet.
  */
 
+require('dotenv').config();
+
 const { app, BrowserWindow, ipcMain, shell, Menu, dialog } = require('electron');
 const path = require('path');
 const { checkDeviceAuth } = require('./deviceAuth');
